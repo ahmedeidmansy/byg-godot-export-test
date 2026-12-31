@@ -1,0 +1,71 @@
+name: Build Windows game
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  statuses: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Godot 4.3 and its export templates
+        run: |
+          set -e
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_linux.x86_64.zip
+          unzip -q Godot_v4.3-stable_linux.x86_64.zip
+          mv Godot_v4.3-stable_linux.x86_64 godot
+          chmod +x godot
+          wget -q https://github.com/godotengine/godot/releases/download/4.3-stable/Godot_v4.3-stable_export_templates.tpz
+          mkdir -p "$HOME/.local/share/godot/export_templates"
+          unzip -q Godot_v4.3-stable_export_templates.tpz -d "$RUNNER_TEMP/tpl"
+          mv "$RUNNER_TEMP/tpl/templates" "$HOME/.local/share/godot/export_templates/4.3.stable"
+
+      - name: Import the project
+        run: ./godot --headless --path . --import || true
+
+      - name: Run the game headlessly and catch script errors
+        run: |
+          set -o pipefail
+          timeout 40 ./godot --headless --path . --quit-after 240 2>&1 | tee "$RUNNER_TEMP/run.log" || true
+          echo "---- headless run output ----"
+          cat "$RUNNER_TEMP/run.log"
+          if grep -qE "SCRIPT ERROR|Parse Error|Invalid call|Cannot open|Failed to load" "$RUNNER_TEMP/run.log"; then
+            echo "::error::The game reported errors when it was actually run"
+            exit 1
+          fi
+
+      - name: Export the Windows build
+        run: |
+          set -o pipefail
+          mkdir -p exports
+          ./godot --headless --path . --export-release "Windows Desktop" "exports/Game.exe" 2>&1 | tee "$RUNNER_TEMP/export.log"
+          ls -lh exports
+          cd exports && zip -q -r ../Game-Windows.zip . && cd ..
+
+      - name: Report a failure so the site can fix it
+        if: failure()
+        run: |
+          LOG="$RUNNER_TEMP/export.log"
+          [ -s "$LOG" ] || LOG="$RUNNER_TEMP/run.log"
+          MSG=$(grep -E "SCRIPT ERROR|Parse Error|ERROR|error" "$LOG" 2>/dev/null | head -3 | tr '\n' ' ' | tr -d '"' | cut -c1-120)
+          [ -n "$MSG" ] || MSG=$(tail -c 300 "$LOG" 2>/dev/null | tr '\n' ' ' | tr -d '"' | cut -c1-120)
+          curl -s -X POST \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.sha }}" \
+            -d "{\"state\":\"failure\",\"context\":\"build-your-game\",\"description\":\"$MSG\"}" || true
+
+      - name: Publish it as a release you can download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: "Windows build ${{ github.run_number }}"
+          body: "Built automatically from this repository by Build Your Game."
+          files: Game-Windows.zip
